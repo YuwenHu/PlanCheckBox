@@ -890,81 +890,47 @@ var Model = (function () {
     };
   }
 
-  /* 本地记录覆盖 JSON 初始值；没有本地记录时回到 JSON 的 done/doneAt/history */
-  function applyProgress(groups, records) {
+  /* 导出：每个题库对应一份桌面版可直接使用的进度文档（v2），同时保留旧版 progress 表方便回导 */
+  function buildExport(groups, docs) {
+    var files = [], progress = {};
     groups.forEach(function (g) {
-      g.tasks.forEach(function (t) {
-        var rec = records ? records[g.fileName + '::' + t.id] : null;
-        if (rec && typeof rec.done === 'boolean') {
-          t.done = rec.done;
-          t.doneAt = rec.doneAt || null;
-          t.history = U.cleanHistory(rec.history);
-          if (!t.history.length && t.done && t.doneAt) t.history = [{ action: 'done', at: t.doneAt }];
-        } else {
-          t.done = t.initialDone;
-          t.doneAt = t.initialDoneAt;
-          t.history = (t.initialHistory || []).slice();
-        }
+      var doc = docs ? docs[g.fileName] : null;
+      var payload = doc ? Progress.docPayload(doc) : null;
+      files.push({
+        fileName: g.fileName,
+        groupName: g.meta.groupName,
+        progressFileName: Progress.progressName(g.fileName),
+        progress: payload
       });
-    });
-  }
-
-  /* 导出：把所有组的完成时间与勾选历史写回各自的 JSON，并附一份记录表 */
-  function buildExport(groups, records) {
-    var progress = {};
-    Object.keys(records || {}).forEach(function (k) {
-      var rec = records[k];
-      progress[k] = {
-        done: !!rec.done,
-        doneAt: rec.doneAt || null,
-        history: U.cleanHistory(rec.history)
-      };
-    });
-    var outGroups = groups.map(function (g) {
-      var clone = null;
-      try { clone = JSON.parse(JSON.stringify(g.raw)); } catch (e) { clone = null; }
-      if (clone) {
-        var byId = Object.create(null);
-        g.tasks.forEach(function (t) { byId[t.id] = t; });
-        U.arr(clone.months).forEach(function (m) {
-          U.arr(m.weeks).forEach(function (w) {
-            U.arr(w.days).forEach(function (d) {
-              U.arr(d.tasks).forEach(function (t) {
-                var model = U.isObj(t) && t.id != null ? byId[t.id] : null;
-                if (model) {
-                  t.done = !!model.done;
-                  t.doneAt = model.doneAt || null;
-                  var hist = U.cleanHistory(model.history);
-                  if (hist.length) t.history = hist;
-                  else delete t.history;
-                }
-              });
-            });
-          });
+      if (payload) {
+        Object.keys(payload.tasks).forEach(function (id) {
+          var rec = payload.tasks[id];
+          progress[g.fileName + '::' + id] = {
+            done: !!rec.done, doneAt: rec.doneAt || null, history: U.cleanHistory(rec.history)
+          };
         });
       }
-      return { fileName: g.fileName, groupName: g.meta.groupName, data: clone };
     });
     return {
       type: 'kyn-progress-export',
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
-      note: '由「任务进度追踪」导出，可用「导入进度」恢复',
-      progress: progress,
-      groups: outGroups
+      note: '由「任务进度追踪」导出：files[].progress 即桌面版 * _progress.json 内容，可另存为 <题库名>_progress.json 直接使用',
+      files: files,
+      progress: progress
     };
   }
 
-  /* 解析导入文件：支持本程序的导出包、单组 JSON、或纯记录表；返回写入条数 */
-  function collectImportRecords(data, fileName, target) {
+  /* 导入：支持桌面版进度文件、本程序导出包、旧导出包、题库内嵌状态；返回写入条数 */
+  function collectImportDocs(data, fileName, docs) {
     var count = 0;
-    function take(f, id, done, doneAt, history) {
-      if (!f || id == null || String(id) === '') return;
-      target[String(f) + '::' + String(id)] = {
-        done: !!done,
-        doneAt: (typeof doneAt === 'string' && doneAt) ? doneAt : null,
-        history: U.cleanHistory(history)
-      };
+    function docFor(name) {
+      if (!docs[name]) docs[name] = Progress.emptyDoc({}, name);
+      return docs[name];
+    }
+    function take(fname, id, title, done, doneAt, history) {
+      if (id == null || String(id) === '') return;
+      Progress.setRecord(docFor(fname), String(id), title, done, doneAt, history);
       count += 1;
     }
     function fromGroupJson(obj, fname) {
@@ -973,30 +939,55 @@ var Model = (function () {
         U.arr(m.weeks).forEach(function (w) {
           U.arr(w.days).forEach(function (d) {
             U.arr(d.tasks).forEach(function (t) {
-              if (U.isObj(t) && t.id != null) take(fname, t.id, t.done, t.doneAt, t.history);
+              if (U.isObj(t) && t.id != null) take(fname, t.id, U.text(t.title), t.done, t.doneAt, t.history);
             });
           });
         });
       });
     }
+    if (!U.isObj(data)) return 0;
+
+    /* 1) 桌面版进度文件：整份接管（含 source 指纹与 unmatched） */
+    if (data.format === Progress.FORMAT) {
+      var doc = Progress.readDoc(data);
+      if (!doc) return 0;
+      var bank = Progress.isProgressName(fileName) ? Progress.bankNameOf(fileName)
+        : (U.text(data.source && data.source.file) || fileName);
+      docs[bank] = doc;
+      return Object.keys(doc.tasks).length + Object.keys(doc.unmatched).length;
+    }
+
+    /* 2) 本程序 v2 导出包 */
+    if (Array.isArray(data.files)) {
+      data.files.forEach(function (item) {
+        if (!U.isObj(item)) return;
+        var fname = U.text(item.fileName) || Progress.bankNameOf(U.text(item.progressFileName));
+        if (!fname || !U.isObj(item.progress)) return;
+        var d = Progress.readDoc(item.progress);
+        if (!d) return;
+        docs[fname] = d;
+        count += Object.keys(d.tasks).length;
+      });
+      if (count) return count;
+    }
+
+    /* 3) 旧导出包：groups[].data 里内嵌 done */
     if (Array.isArray(data.groups)) {
       data.groups.forEach(function (item) {
         if (U.isObj(item) && U.isObj(item.data)) fromGroupJson(item.data, U.text(item.fileName));
       });
+    /* 4) 单个题库 JSON 内嵌状态 */
     } else if (U.isObj(data.meta) && Array.isArray(data.months)) {
       fromGroupJson(data, fileName);
     }
-    /* progress 表最后写入，优先级最高；没有 history 的旧文件照常兼容 */
+
+    /* 5) 旧版 progress 表最后写入，优先级最高 */
     if (U.isObj(data.progress)) {
       Object.keys(data.progress).forEach(function (k) {
         var rec = data.progress[k];
-        if (!U.isObj(rec) || k.indexOf('::') < 0 || typeof rec.done !== 'boolean') return;
-        target[k] = {
-          done: rec.done,
-          doneAt: rec.doneAt || null,
-          history: U.cleanHistory(rec.history)
-        };
-        count += 1;
+        if (!U.isObj(rec) || k.indexOf('::') < 0) return;
+        var i = k.indexOf('::');
+        take(k.slice(0, i), k.slice(i + 2), rec.title, rec.done, rec.doneAt, rec.history);
       });
     }
     return count;
@@ -1014,7 +1005,347 @@ var Model = (function () {
     groupByDay: groupByDay, monthRange: monthRange, monthEntries: monthEntries,
     topicSummaries: topicSummaries, groupColor: groupColor, predict: predict,
     sortGroups: sortGroups, subjectRank: subjectRank,
-    applyProgress: applyProgress, buildExport: buildExport, collectImportRecords: collectImportRecords
+    buildExport: buildExport, collectImportDocs: collectImportDocs
+  };
+})();
+
+/* =============================================================================
+ * 模块 2.5  题库 / 进度分离  Progress
+ * 与桌面版 app/core/progress.py 完全互通：
+ * - 题库只读，进度写入同目录的 <题库名>_progress.json
+ * - 指纹四要素 hash / taskCount / generatedAt / formatVersion，四项全等才算同源
+ * - 不同源按「id 命中 → 标题兜底 → id 命中但标题已改」三轮迁移，剩余旧记录留在 unmatched
+ * ========================================================================== */
+var Progress = (function () {
+  var FORMAT = 'plancheckbox-progress';
+  var VERSION = 1;
+  var SUFFIX = '_progress.json';
+  var SOURCE_KEYS = ['hash', 'taskCount', 'generatedAt', 'formatVersion'];
+  var META_KEYS = ['groupName', 'subject', 'kind', 'priority', 'examDate', 'planStart', 'generatedAt', 'version'];
+  var K256 = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ];
+
+  function extend(target) {
+    for (var i = 1; i < arguments.length; i++) {
+      var src = arguments[i];
+      if (!U.isObj(src)) continue;
+      Object.keys(src).forEach(function (k) { target[k] = src[k]; });
+    }
+    return target;
+  }
+  function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+  function utf8(text) {
+    if (typeof window.TextEncoder === 'function') return new window.TextEncoder().encode(String(text));
+    var out = [];
+    for (var i = 0; i < text.length; i++) {
+      var c = text.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+      else if (c < 0xd800 || c >= 0xe000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      else {
+        i += 1;
+        var cp = 0x10000 + (((c & 0x3ff) << 10) | (text.charCodeAt(i) & 0x3ff));
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+      }
+    }
+    return new Uint8Array(out);
+  }
+  /* 纯 JS SHA-256：与桌面版 hashlib.sha256 结果一致，且不依赖 secure context 的 crypto.subtle */
+  function sha256Hex(text) {
+    var bytes = utf8(text);
+    var len = bytes.length;
+    var blocks = Math.ceil((len + 9) / 64);
+    var buf = new Uint8Array(blocks * 64);
+    buf.set(bytes);
+    buf[len] = 0x80;
+    var dv = new DataView(buf.buffer);
+    dv.setUint32(blocks * 64 - 8, Math.floor(len / 536870912));
+    dv.setUint32(blocks * 64 - 4, (len << 3) >>> 0);
+    var H = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+      0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    var w = new Uint32Array(64);
+    for (var b = 0; b < blocks; b++) {
+      var off = b * 64, i;
+      for (i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+      for (i = 16; i < 64; i++) {
+        var s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+        var s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      var a = H[0], bb = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (i = 0; i < 64; i++) {
+        var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        var ch = (e & f) ^ (~e & g);
+        var t1 = (h + S1 + ch + K256[i] + w[i]) >>> 0;
+        var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        var maj = (a & bb) ^ (a & c) ^ (bb & c);
+        var t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = bb; bb = a; a = (t1 + t2) >>> 0;
+      }
+      H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + bb) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+    var hex = '';
+    for (var j = 0; j < 8; j++) hex += ('00000000' + H[j].toString(16)).slice(-8);
+    return hex;
+  }
+
+  function baseName(fileName) {
+    return String(fileName || '').replace(/\\/g, '/').split('/').pop();
+  }
+  /* math2_checkbox_use.json → math2_checkbox_use_progress.json */
+  function progressName(fileName) {
+    return baseName(fileName).replace(/\.json$/i, '') + SUFFIX;
+  }
+  function isProgressName(fileName) { return /_progress\.json$/i.test(baseName(fileName)); }
+  function bankNameOf(progressFileName) {
+    return baseName(progressFileName).replace(/_progress\.json$/i, '.json');
+  }
+  function normTitle(value) { return String(value == null ? '' : value).replace(/\s+/g, ' ').trim(); }
+
+  /* ---------- 指纹：只取影响「这份计划是什么」的字段 ---------- */
+  function scalar(v) {
+    if (v === null || v === undefined) return 'null';
+    if (typeof v === 'number') return String(Math.trunc(v));
+    if (typeof v === 'string') return JSON.stringify(v);
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    return 'null';
+  }
+  function rawMeta(group) {
+    return U.isObj(group && group.raw && group.raw.meta) ? group.raw.meta : {};
+  }
+  /* 与 Python json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':')) 对齐 */
+  function canonical(group) {
+    var meta = rawMeta(group);
+    var metaParts = META_KEYS.slice().sort().map(function (k) {
+      return JSON.stringify(k) + ':' + scalar(meta[k]);
+    });
+    var tasks = group.tasks.map(function (t) {
+      return '[' + [t.id, t.title, t.date, t.topic, t.kind, t.priority,
+        Math.trunc(Number(t.minutes) || 0), t.slot].map(scalar).join(',') + ']';
+    });
+    return '{"meta":{' + metaParts.join(',') + '},"tasks":[' + tasks.join(',') + ']}';
+  }
+  function fingerprint(group) {
+    var meta = rawMeta(group);
+    var version = meta.version;
+    return {
+      hash: sha256Hex(canonical(group)),
+      taskCount: group.tasks.length,
+      generatedAt: typeof meta.generatedAt === 'string' ? meta.generatedAt : '',
+      formatVersion: (typeof version === 'number' || typeof version === 'string') ? version : null
+    };
+  }
+  function sameSource(a, b) {
+    if (!U.isObj(a) || !U.isObj(b)) return false;
+    for (var i = 0; i < SOURCE_KEYS.length; i++) {
+      if (a[SOURCE_KEYS[i]] !== b[SOURCE_KEYS[i]]) return false;
+    }
+    return true;
+  }
+
+  /* ---------- 记录与文档 ---------- */
+  function record(raw) {
+    if (!U.isObj(raw)) return null;
+    var doneAt = typeof raw.doneAt === 'string' && raw.doneAt.trim() ? raw.doneAt.trim() : null;
+    var history = U.cleanHistory(raw.history);
+    var done = !!raw.done;
+    if (!history.length && done && doneAt) history = [{ action: 'done', at: doneAt }];
+    return { title: typeof raw.title === 'string' ? raw.title : '', done: done, doneAt: doneAt, history: history };
+  }
+  function hasState(rec) {
+    return !!(rec && (rec.done || rec.doneAt || (rec.history && rec.history.length)));
+  }
+  function emptyDoc(fp, fileName) {
+    fp = fp || {};
+    return {
+      format: FORMAT, version: VERSION,
+      source: {
+        hash: fp.hash === undefined ? null : fp.hash,
+        taskCount: fp.taskCount === undefined ? null : fp.taskCount,
+        generatedAt: fp.generatedAt === undefined ? null : fp.generatedAt,
+        formatVersion: fp.formatVersion === undefined ? null : fp.formatVersion,
+        file: fileName || ''
+      },
+      updatedAt: '', tasks: {}, unmatched: {}
+    };
+  }
+  function readDoc(data) {
+    if (!U.isObj(data) || data.format !== FORMAT) return null;
+    var tasks = {}, unmatched = {};
+    if (U.isObj(data.tasks)) {
+      Object.keys(data.tasks).forEach(function (k) {
+        var rec = record(data.tasks[k]);
+        if (rec) tasks[String(k)] = rec;
+      });
+    }
+    if (U.isObj(data.unmatched)) {
+      Object.keys(data.unmatched).forEach(function (k) {
+        var rec = record(data.unmatched[k]);
+        if (rec) {
+          if (typeof data.unmatched[k].note === 'string') rec.note = data.unmatched[k].note;
+          unmatched[String(k)] = rec;
+        }
+      });
+    }
+    return {
+      format: FORMAT, version: VERSION,
+      source: U.isObj(data.source) ? data.source : {},
+      updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : '',
+      tasks: tasks, unmatched: unmatched
+    };
+  }
+  function legacyDoc(group, fp) {
+    var doc = emptyDoc(fp, group.fileName);
+    group.tasks.forEach(function (t) {
+      var rec = record({ title: t.title, done: t.initialDone, doneAt: t.initialDoneAt, history: t.initialHistory });
+      if (hasState(rec)) doc.tasks[t.id] = rec;
+    });
+    return doc;
+  }
+  function apply(group, doc) {
+    var tasks = (doc && doc.tasks) || {};
+    group.tasks.forEach(function (t) {
+      var rec = Object.prototype.hasOwnProperty.call(tasks, t.id) ? tasks[t.id] : null;
+      if (!rec) { t.done = false; t.doneAt = null; t.history = []; return; }
+      t.done = !!rec.done;
+      t.doneAt = rec.doneAt || null;
+      t.history = U.cleanHistory(rec.history);
+    });
+  }
+  function setRecord(doc, taskId, title, done, doneAt, history) {
+    var rec = record({ title: title, done: done, doneAt: doneAt, history: history });
+    doc.tasks = doc.tasks || {};
+    if (hasState(rec)) doc.tasks[String(taskId)] = rec;
+    else delete doc.tasks[String(taskId)];
+  }
+
+  /* ---------- 迁移 ---------- */
+  function messageOf(r) {
+    if (r.sameSource) return '';
+    var detail = [];
+    if (r.byId) detail.push('id 匹配 ' + r.byId + ' 条');
+    if (r.idRetitled) detail.push('id 匹配但标题已变 ' + r.idRetitled + ' 条');
+    if (r.byTitle) detail.push('标题匹配 ' + r.byTitle + ' 条');
+    var text = '检测到题库已更新，进度已迁移';
+    if (detail.length) text += '（' + detail.join('，') + '）';
+    if (r.keptUnmatched) {
+      text += '；' + r.keptUnmatched + ' 条旧记录找不到对应任务，已保留在进度文件的 unmatched 区域';
+    }
+    return text;
+  }
+  function resolve(doc, group, fp) {
+    var report = { sameSource: sameSource(doc.source, fp), byId: 0, byTitle: 0, idRetitled: 0, keptUnmatched: 0, message: '' };
+    var pool = {}, byTitle = {};
+    group.tasks.forEach(function (t) {
+      pool[t.id] = t;
+      var key = normTitle(t.title);
+      (byTitle[key] = byTitle[key] || []).push(t);
+    });
+    var old = doc.tasks || {};
+    var matched = {}, claimed = Object.create(null), consumed = Object.create(null);
+
+    /* 第一轮：id 命中且标题一致（旧记录没存标题时只认 id） */
+    Object.keys(old).forEach(function (tid) {
+      var task = pool[tid];
+      if (!task) return;
+      var stored = normTitle(old[tid].title);
+      if (stored && stored !== normTitle(task.title)) return;
+      matched[tid] = extend({}, old[tid], { title: task.title });
+      claimed[tid] = 1; consumed[tid] = 1; report.byId += 1;
+    });
+    var rest = Object.keys(old).filter(function (tid) { return !consumed[tid]; });
+
+    /* 第二轮：标题兜底，每个新任务只用一次 */
+    rest.forEach(function (tid) {
+      var key = normTitle(old[tid].title);
+      if (!key) return;
+      var list = byTitle[key] || [];
+      for (var i = 0; i < list.length; i++) {
+        var task = list[i];
+        if (claimed[task.id]) continue;
+        matched[task.id] = extend({}, old[tid], { title: task.title });
+        claimed[task.id] = 1; consumed[tid] = 1; report.byTitle += 1;
+        break;
+      }
+    });
+
+    /* 第三轮：id 命中但标题变了（同一任务被重命名） */
+    rest.forEach(function (tid) {
+      if (consumed[tid] || !pool[tid]) return;
+      matched[tid] = extend({}, old[tid], { title: pool[tid].title });
+      claimed[tid] = 1; consumed[tid] = 1; report.idRetitled += 1;
+    });
+
+    /* 其余旧记录原样保留，供以后换回旧题库时再用 */
+    var unmatched = extend({}, doc.unmatched || {});
+    Object.keys(old).forEach(function (tid) {
+      if (consumed[tid]) return;
+      var key = 'task:' + tid;
+      if (Object.prototype.hasOwnProperty.call(unmatched, key)) {
+        key = 'task:' + tid + ':' + (old[tid].doneAt || (report.keptUnmatched + 1));
+      }
+      unmatched[key] = extend({}, old[tid], { note: '题库中找不到对应任务（旧 id：' + tid + '）' });
+      report.keptUnmatched += 1;
+    });
+
+    report.message = messageOf(report);
+    return {
+      doc: {
+        format: FORMAT, version: VERSION,
+        source: {
+          hash: fp.hash, taskCount: fp.taskCount, generatedAt: fp.generatedAt, formatVersion: fp.formatVersion,
+          file: (doc.source && doc.source.file) || group.fileName
+        },
+        updatedAt: doc.updatedAt || '',
+        tasks: matched, unmatched: unmatched
+      },
+      report: report
+    };
+  }
+
+  /* ---------- 序列化：与桌面版一致（2 空格缩进、LF、结尾换行、tasks 键排序） ---------- */
+  function sortedCopy(obj) {
+    var out = {};
+    Object.keys(obj || {}).sort().forEach(function (k) { out[k] = obj[k]; });
+    return out;
+  }
+  function docPayload(doc) {
+    var src = doc.source || {};
+    return {
+      format: FORMAT, version: VERSION,
+      source: {
+        hash: src.hash === undefined ? null : src.hash,
+        taskCount: src.taskCount === undefined ? null : src.taskCount,
+        generatedAt: src.generatedAt === undefined ? null : src.generatedAt,
+        formatVersion: src.formatVersion === undefined ? null : src.formatVersion,
+        file: src.file === undefined ? '' : src.file
+      },
+      updatedAt: doc.updatedAt || '',
+      tasks: sortedCopy(doc.tasks),
+      unmatched: sortedCopy(doc.unmatched)
+    };
+  }
+  function serializeDoc(doc) {
+    return JSON.stringify(docPayload(doc), null, '  ') + '\n';
+  }
+
+  return {
+    FORMAT: FORMAT, VERSION: VERSION, SUFFIX: SUFFIX, SOURCE_KEYS: SOURCE_KEYS,
+    progressName: progressName, isProgressName: isProgressName, bankNameOf: bankNameOf,
+    sha256Hex: sha256Hex, canonical: canonical, fingerprint: fingerprint, sameSource: sameSource,
+    record: record, hasState: hasState, emptyDoc: emptyDoc, readDoc: readDoc,
+    legacyDoc: legacyDoc, apply: apply, setRecord: setRecord, resolve: resolve,
+    serializeDoc: serializeDoc, docPayload: docPayload
   };
 })();
 
@@ -1024,9 +1355,10 @@ var Model = (function () {
  * 其余模块不得直接使用 FileReader 或 localStorage
  * ========================================================================== */
 var Store = (function () {
-  var K_PROGRESS = 'kyn.progress.v1';
+  var K_LEGACY = 'kyn.progress.v1';   // 旧版扁平记录：fileName::taskId，仅用于一次性迁移
+  var K_DOCS = 'kyn.progress.v2';     // 新版：按题库保存 progress 文档
   var K_SESSION = 'kyn.session.v1';
-  var records = null;
+  var docs = null;
   var session = null;
   var storageOK = true;
 
@@ -1038,11 +1370,11 @@ var Store = (function () {
     catch (e) { storageOK = false; return false; }
   }
 
-  function loadRecords() {
-    if (records) return records;
-    var raw = safeGet(K_PROGRESS);
-    records = {};
-    if (!raw) return records;
+  /* 旧版扁平记录：仅用于迁移到按题库拆分的进度文档 */
+  function loadLegacyRecords() {
+    var raw = safeGet(K_LEGACY);
+    var out = {};
+    if (!raw) return out;
     try {
       var data = JSON.parse(raw);
       var body = U.isObj(data) && U.isObj(data.records) ? data.records : data;
@@ -1050,32 +1382,80 @@ var Store = (function () {
         Object.keys(body).forEach(function (k) {
           var rec = body[k];
           if (U.isObj(rec) && typeof rec.done === 'boolean') {
-            records[k] = {
-              done: rec.done,
-              doneAt: rec.doneAt || null,
-              history: U.cleanHistory(rec.history)
-            };
+            out[k] = { done: rec.done, doneAt: rec.doneAt || null, history: U.cleanHistory(rec.history) };
           }
         });
       }
-    } catch (e) { records = {}; }
-    return records;
+    } catch (e) { out = {}; }
+    return out;
   }
-  function saveRecords() {
-    return safeSet(K_PROGRESS, JSON.stringify({
-      version: 1,
-      updatedAt: new Date().toISOString(),
-      records: loadRecords()
-    }));
+
+  /* 按题库保存的进度文档：{ fileName: progressDoc } */
+  function loadDocs() {
+    if (docs) return docs;
+    docs = {};
+    var raw = safeGet(K_DOCS);
+    if (raw) {
+      try {
+        var data = JSON.parse(raw);
+        var body = U.isObj(data) && U.isObj(data.docs) ? data.docs : null;
+        if (body) {
+          Object.keys(body).forEach(function (k) {
+            var doc = Progress.readDoc(body[k]);
+            if (doc) {
+              if (typeof body[k].digest === 'string') doc.digest = body[k].digest;
+              docs[k] = doc;
+            }
+          });
+        }
+      } catch (e) { docs = {}; }
+      return docs;
+    }
+    /* 从 v1 迁移： fileName::taskId → 该文件的 tasks[id]；来源指纹未知，首次对齐时按最新题库补全 */
+    var legacy = loadLegacyRecords();
+    var grouped = {};
+    Object.keys(legacy).forEach(function (k) {
+      var i = k.indexOf('::');
+      if (i < 0) return;
+      var file = k.slice(0, i), id = k.slice(i + 2);
+      (grouped[file] = grouped[file] || {})[id] = legacy[k];
+    });
+    Object.keys(grouped).forEach(function (file) {
+      docs[file] = Progress.emptyDoc({}, file);
+      docs[file].tasks = grouped[file];
+    });
+    return docs;
+  }
+  function saveDocs() {
+    var body = {};
+    Object.keys(loadDocs()).forEach(function (k) {
+      var doc = docs[k];
+      body[k] = Progress.docPayload(doc);
+      if (doc.digest) body[k].digest = doc.digest;
+    });
+    return safeSet(K_DOCS, JSON.stringify({ version: 2, updatedAt: new Date().toISOString(), docs: body }));
+  }
+  function docFor(fileName) { return loadDocs()[fileName] || null; }
+  function putDoc(fileName, doc, digest) {
+    if (digest) doc.digest = digest;
+    loadDocs()[fileName] = doc;
+    return saveDocs();
   }
   function keyFor(fileName, taskId) { return String(fileName) + '::' + String(taskId); }
-  function setRecord(fileName, taskId, rec) {
-    loadRecords()[keyFor(fileName, taskId)] = {
-      done: !!rec.done,
-      doneAt: rec.doneAt || null,
-      history: U.cleanHistory(rec.history)
-    };
-    return saveRecords();
+  function setRecord(fileName, taskId, title, rec) {
+    var doc = docFor(fileName);
+    if (!doc) {
+      doc = Progress.emptyDoc({}, fileName);
+      loadDocs()[fileName] = doc;
+    }
+    Progress.setRecord(doc, taskId, title, rec.done, rec.doneAt, rec.history);
+    doc.updatedAt = new Date().toISOString();
+    return saveDocs();
+  }
+  /* 兼容旧调用：按 fileName::taskId 读取一条记录 */
+  function getRecord(fileName, taskId) {
+    var doc = docFor(fileName);
+    return doc && Object.prototype.hasOwnProperty.call(doc.tasks, String(taskId)) ? doc.tasks[String(taskId)] : null;
   }
 
   /* 刷新后回到上次的文件与页面（文件内容缓存在 localStorage，只读一次盘） */
@@ -1131,9 +1511,12 @@ var Store = (function () {
   function savePrefs(o) { return safeSet('kyn.autosave.v1', JSON.stringify(o)); }
 
   return {
-    loadRecords: loadRecords,
-    saveRecords: saveRecords,
+    loadDocs: loadDocs,
+    saveDocs: saveDocs,
+    docFor: docFor,
+    putDoc: putDoc,
     setRecord: setRecord,
+    getRecord: getRecord,
     keyFor: keyFor,
     loadSession: loadSession,
     saveSession: saveSession,
@@ -1238,6 +1621,21 @@ var FS = (function () {
       return Promise.resolve(w.write(text)).then(function () { return w.close(); });
     });
   }
+  /* 目录/文件探测：不存在时返回 null，不抛错，便于「两处都找」 */
+  function getDir(parent, name) {
+    if (!parent || typeof parent.getDirectoryHandle !== 'function') return Promise.resolve(null);
+    return Promise.resolve(parent.getDirectoryHandle(name)).then(null, function () { return null; });
+  }
+  function getDirCreate(parent, name) {
+    if (!parent || typeof parent.getDirectoryHandle !== 'function') {
+      return Promise.reject(new Error('当前目录不支持创建子目录'));
+    }
+    return Promise.resolve(parent.getDirectoryHandle(name, { create: true }));
+  }
+  function getFile(parent, name) {
+    if (!parent || typeof parent.getFileHandle !== 'function') return Promise.resolve(null);
+    return Promise.resolve(parent.getFileHandle(name)).then(null, function () { return null; });
+  }
   function errorText(e) {
     if (!e) return '未知错误';
     if (e.name === 'NotFoundError') return '目录中找不到该文件';
@@ -1257,6 +1655,9 @@ var FS = (function () {
     detectFormat: detectFormat,
     serialize: serialize,
     writeText: writeText,
+    getDir: getDir,
+    getDirCreate: getDirCreate,
+    getFile: getFile,
     errorText: errorText,
     idbSet: idbSet,
     idbGet: idbGet
@@ -1274,6 +1675,7 @@ var AutoSave = (function () {
     authFailed: false,
     lastAt: null,
     error: '',
+    fallback: '',
     status: '未关联目录'
   };
   var timers = Object.create(null);
@@ -1295,6 +1697,7 @@ var AutoSave = (function () {
     if (state.needAuth) { state.status = base + ' · 需要重新授权'; return state.status; }
     if (!state.enabled) { state.status = base + ' · 自动写盘已暂停'; return state.status; }
     state.status = base + (state.lastAt ? ' · 上次写回 ' + clockText(state.lastAt) : ' · 等待首次写回');
+    if (state.fallback) state.status += ' · ' + state.fallback;
     return state.status;
   }
   /* 只刷新状态行，避免写回成功后整页重绘打断用户操作 */
@@ -1374,6 +1777,7 @@ var AutoSave = (function () {
         return FS.idbSet('dir', dir).catch(function () { return null; }).then(function () {
           Router.render(true);
           toast('已关联目录「' + state.dirName + '」，自动写盘已开启');
+          Actions.hydrateAll();
           return true;
         });
       });
@@ -1427,43 +1831,96 @@ var AutoSave = (function () {
     requestEnable();
   }
 
-  /* 写回时只更新目标任务：done / doneAt / history */
-  function applyTask(raw, taskId, rec) {
-    var found = false;
-    function walk(list, cb) { U.arr(list).forEach(cb); }
-    walk(raw.months, function (m) {
-      walk(m && m.weeks, function (w) {
-        walk(w && w.days, function (d) {
-          walk(d && d.tasks, function (t) {
-            if (!U.isObj(t) || t.id == null || String(t.id) !== String(taskId)) return;
-            t.done = !!rec.done;
-            t.doneAt = rec.doneAt || null;
-            var hist = U.cleanHistory(rec.history);
-            if (hist.length) t.history = hist; else delete t.history;
-            found = true;
+  /* 进度落点：题库在 <已授权目录>\banks\ 下 → <目录>\progress\<题库名>_progress.json；
+     题库不在 banks\ 下 → 题库同目录。读取时优先 progress\，再退回题库同目录。 */
+  function resolvePlaces(fileName, create) {
+    var root = state.handle;
+    if (!root) return Promise.resolve(null);
+    return FS.getDir(root, 'banks').then(function (banks) {
+      if (!banks) {
+        return FS.getDir(root, 'progress').then(function (pd) {
+          var reason = root.name === 'banks'
+            ? '当前关联的是题库目录「banks」，无法访问上级 progress；请改选数据根目录（含 banks / progress）'
+            : '';
+          return { read: pd ? [pd, root] : [root], write: root, label: '', reason: reason };
+        });
+      }
+      return FS.getFile(banks, fileName).then(function (bankInBanks) {
+        if (!bankInBanks) {
+          /* 题库不在 banks\ 下：退回题库同目录（此处即已授权目录） */
+          return FS.getDir(root, 'progress').then(function (pd) {
+            return { read: pd ? [pd, root] : [root], write: root, label: '', reason: '' };
+          });
+        }
+        return FS.getDir(root, 'progress').then(function (pd) {
+          if (pd) return { read: [pd, banks], write: pd, label: 'progress\\', reason: '' };
+          if (!create) return { read: [banks], write: null, label: '', reason: '' };
+          return FS.getDirCreate(root, 'progress').then(function (made) {
+            return { read: [made, banks], write: made, label: 'progress\\', reason: '' };
+          }, function (e) {
+            return {
+              read: [banks], write: banks, label: '',
+              reason: '无法创建进度目录「progress」（' + FS.errorText(e) + '），已改为写入题库同目录「banks」'
+            };
           });
         });
       });
     });
-    return found;
   }
-  /* 若原文件自带 progress 段，也同步更新其中的记录（不改动其它键） */
-  function applyProgress(raw, fileName, ids, records) {
-    if (!U.isObj(raw.progress)) return;
-    ids.forEach(function (id) {
-      var rec = records[fileName + '::' + id];
-      if (!rec) return;
-      [String(id), fileName + '::' + String(id)].forEach(function (k) {
-        var p = raw.progress[k];
-        if (!U.isObj(p)) return;
-        p.done = !!rec.done;
-        if ('doneAt' in p) p.doneAt = rec.doneAt || null;
-        var hist = U.cleanHistory(rec.history);
-        if (hist.length) p.history = hist; else if ('history' in p) p.history = [];
-      });
+
+  /* 读取磁盘进度：progress\ 优先，找不到再读题库同目录 */
+  function readDiskDoc(fileName) {
+    return resolvePlaces(fileName, false).then(function (places) {
+      if (!places) return null;
+      var dirs = places.read.filter(Boolean);
+      var outName = Progress.progressName(fileName);
+      function step(i) {
+        if (i >= dirs.length) return null;
+        return FS.getFile(dirs[i], outName).then(function (fh) {
+          if (!fh) return step(i + 1);
+          return fh.getFile().then(function (file) {
+            if (!file || !file.size) return step(i + 1);
+            return file.text().then(function (text) {
+              var data;
+              try { data = JSON.parse(text); } catch (e) { return step(i + 1); }
+              var doc = Progress.readDoc(data);
+              if (!doc) return step(i + 1);
+              return { doc: doc, text: text };
+            });
+          });
+        });
+      }
+      return step(0);
     });
   }
 
+  /* 关联目录后把磁盘进度并入本地；磁盘较新时以磁盘为准 */
+  function hydrate(names) {
+    if (!state.supported || !state.handle || !names || !names.length) return Promise.resolve(false);
+    return FS.permission(state.handle).then(function (p) {
+      if (p !== 'granted') return false;
+      var changed = false;
+      var chain = Promise.resolve();
+      names.forEach(function (name) {
+        chain = chain.then(function () {
+          return readDiskDoc(name).then(function (hit) {
+            if (!hit) return;
+            var local = Store.docFor(name);
+            var hasLocal = !!(local && Object.keys(local.tasks).length);
+            var diskAt = Date.parse(hit.doc.updatedAt || '');
+            var localAt = Date.parse((local && local.updatedAt) || '');
+            if (hasLocal && !isNaN(diskAt) && !isNaN(localAt) && localAt >= diskAt) return;
+            hit.doc.digest = FS.digest(hit.text);
+            Store.putDoc(name, hit.doc);
+            changed = true;
+          });
+        });
+      });
+      return chain.then(function () { return changed; });
+    }).catch(function () { return false; });
+  }
+
+  /* 写回目标：<数据根>\progress\ 或题库同目录的 <题库名>_progress.json；题库文件本身只读 */
   function flush(fileName) {
     var ids = Object.keys(pending[fileName] || {});
     delete pending[fileName];
@@ -1473,7 +1930,12 @@ var AutoSave = (function () {
       fail('写回失败：找不到已载入的组「' + fileName + '」');
       return Promise.resolve(false);
     }
-    var fmt = entry.format || FS.defaultFormat();
+    var doc = Store.docFor(fileName);
+    if (!doc) {
+      fail('写回失败：找不到「' + fileName + '」的进度数据');
+      return Promise.resolve(false);
+    }
+    var outName = Progress.progressName(fileName);
     return FS.permission(state.handle).then(function (p) {
       if (p !== 'granted') {
         state.needAuth = true;
@@ -1482,46 +1944,47 @@ var AutoSave = (function () {
         fail('目录写入授权已失效，自动写盘已停用；请点「重新授权」后重试');
         return false;
       }
-      return state.handle.getFileHandle(fileName).then(function (fh) {
+      return resolvePlaces(fileName, true);
+    }).then(function (places) {
+      if (places === false) return false;
+      if (!places || !places.write) {
+        fail('写回失败：没有可用的进度目录');
+        return false;
+      }
+      if (places.reason) {
+        if (state.fallback !== places.reason) toast(places.reason);
+        state.fallback = places.reason;
+      } else {
+        state.fallback = '';
+      }
+      paint();
+      return places.write.getFileHandle(outName, { create: true }).then(function (fh) {
         return fh.getFile().then(function (file) {
           return file.text().then(function (current) {
-            var baseline = entry.digest || null;
-            if (baseline && FS.digest(current) !== baseline) {
-              var ok = window.confirm('检测到「' + fileName + '」已被外部修改。\n是否用当前页面的记录覆盖它？\n点「取消」则不覆盖，可改用「导出」备份。');
-              if (!ok) {
-                fail('文件已变化，已跳过写回「' + fileName + '」（可改用导出）');
-                return false;
+            if (file.size > 0) {
+              var baseline = doc.digest || null;
+              var changed = baseline ? FS.digest(current) !== baseline : true;
+              if (changed) {
+                var tip = baseline
+                  ? '检测到进度文件「' + outName + '」已被外部修改。'
+                  : '目标目录已存在进度文件「' + outName + '」，但本机没有它的最新副本。';
+                var ok = window.confirm(tip + '\n是否用当前页面的记录覆盖它？\n点「取消」则不覆盖，可改用「导出」备份。');
+                if (!ok) {
+                  fail('进度文件已变化，已跳过写回「' + outName + '」（可改用导出）');
+                  return false;
+                }
               }
             }
-            var clone = JSON.parse(JSON.stringify(entry.group.raw));
-            var records = Store.loadRecords();
-            var changed = [];
-            ids.forEach(function (id) {
-              var rec = records[fileName + '::' + id];
-              if (!rec) return;
-              if (applyTask(clone, id, rec)) changed.push(id);
-            });
-            applyProgress(clone, fileName, changed, records);
-            if (!changed.length) {
-              fail('写回失败：目标任务的 id 在原 JSON 中不存在');
-              return false;
-            }
-            var text = FS.serialize(clone, fmt);
+            doc.updatedAt = new Date().toISOString();
+            var text = Progress.serializeDoc(doc);
             return FS.writeText(fh, text).then(function () {
-              entry.group.raw = clone;
-              entry.raw = clone;
-              entry.text = text;
-              entry.digest = FS.digest(text);
+              doc.digest = FS.digest(text);
+              Store.saveDocs();
               state.lastAt = new Date().toISOString();
               state.error = '';
               refreshStatus();
               paint();
-              if (typeof fh.getFile === 'function') {
-                Promise.resolve(fh.getFile()).then(function (f2) {
-                  entry.lastModified = f2.lastModified;
-                }).catch(function () { /* 忽略 */ });
-              }
-              toast('已静默写回「' + fileName + '」' + (changed.length > 1 ? '（' + changed.length + ' 项）' : ''));
+              toast('已静默写回「' + (places.label || '') + outName + '」' + (ids.length > 1 ? '（' + ids.length + ' 项）' : ''));
               return true;
             });
           });
@@ -1565,6 +2028,7 @@ var AutoSave = (function () {
     schedule: schedule,
     cancel: cancel,
     cancelAll: cancelAll,
+    hydrate: hydrate,
     flushNow: flush
   };
 })();
@@ -1622,7 +2086,7 @@ var Views = (function () {
             '<span class="autosave-status' + (fs.error ? ' is-error' : '') + '" id="autosaveStatus">' +
               U.esc(status) + '</span></div>' +
           '<div class="autosave-note">' + (fs.supported
-            ? '关联目录后，勾选/取消会防抖 1 秒静默写回该组 JSON；检测到外部改动会先询问，不会静默覆盖。'
+            ? '关联数据根目录（含 banks / progress）后，勾选/取消会防抖 1 秒静默写回「progress\\<题库名>_progress.json」；题库不在 banks\\ 下时写题库同目录。题库文件本身只读，进度文件被外部改动会先询问，不会静默覆盖。'
             : '当前浏览器不支持 File System Access API，自动写盘不可用；勾选仍保存在本机，可继续导出。') +
           '</div>' +
         '</div>' +
@@ -2197,7 +2661,8 @@ var App = {
   heatYear: null,       // 热力图选中的年份
   heatTip: '',          // 热力图点选的日期
   ovMonth: '',          // 总览页「全部科目月历」当前月份（YYYY-MM，空表示当月）
-  dayDetail: ''         // 月历展开的日期
+  dayDetail: '',        // 月历展开的日期
+  progressNotice: ''    // 题库更新后的一次性迁移提示
 };
 
 function findGroup(fileName) {
@@ -2208,7 +2673,26 @@ function findGroup(fileName) {
 }
 function rebuildGroups() {
   App.groups = App.files.filter(function (f) { return f.group; }).map(function (f) { return f.group; });
-  Model.applyProgress(App.groups, Store.loadRecords());
+  var docs = Store.loadDocs();
+  var touched = false;
+  App.groups.forEach(function (g) {
+    var fp = Progress.fingerprint(g);
+    var doc = docs[g.fileName];
+    if (!doc) {
+      /* 老题库把 done/doneAt/history 内嵌在任务里：首次加载时转成内存进度文档，题库文件不动 */
+      docs[g.fileName] = Progress.legacyDoc(g, fp);
+      touched = true;
+      Progress.apply(g, docs[g.fileName]);
+      return;
+    }
+    var hadSource = U.isObj(doc.source) && !!doc.source.hash;
+    var res = Progress.resolve(doc, g, fp);
+    docs[g.fileName] = res.doc;
+    touched = true;
+    if (hadSource && res.report.message) App.progressNotice = res.report.message;
+    Progress.apply(g, res.doc);
+  });
+  if (touched) Store.saveDocs();
 }
 function persist() {
   var files = App.files.filter(function (f) { return f.raw; }).map(function (f) {
@@ -2241,6 +2725,20 @@ function toast(msg, kind) {
 }
 
 var Actions = {
+  /* 关联目录或载入题库后，把磁盘进度并入本地（progress\ 优先，其次题库同目录） */
+  hydrateAll: function (names) {
+    var list = Array.isArray(names) ? names : App.groups.map(function (g) { return g.fileName; });
+    if (!list.length) return Promise.resolve(false);
+    return AutoSave.hydrate(list).then(function (changed) {
+      if (changed) {
+        rebuildGroups();
+        persist();
+        Router.render(true);
+      }
+      return changed;
+    });
+  },
+
   addFiles: function (fileList) {
     var incoming = Array.prototype.slice.call(fileList || []);
     if (!incoming.length) return Promise.resolve();
@@ -2260,6 +2758,20 @@ var Actions = {
           entry.error = '不是合法的 JSON（文件内容无法解析，可能已损坏或被截断）';
           return entry;
         }
+        /* 进度文件（桌面版 plancheckbox-progress）：按题库名挂到进度文档，不进入题库列表 */
+        if (U.isObj(raw) && raw.format === Progress.FORMAT) {
+          var pdoc = Progress.readDoc(raw);
+          if (pdoc) {
+            var bank = Progress.isProgressName(entry.fileName)
+              ? Progress.bankNameOf(entry.fileName)
+              : (U.text(raw.source && raw.source.file) || entry.fileName);
+            pdoc.digest = FS.digest(text);
+            Store.putDoc(bank, pdoc);
+            return { progressOnly: true, fileName: bank, progressName: entry.fileName };
+          }
+          entry.error = '进度文件结构不完整（缺少 tasks / source）';
+          return entry;
+        }
         var res = Parser.build(raw, entry.fileName, entry.displayName);
         if (res.ok) { entry.raw = raw; entry.group = res.group; entry.displayName = res.group.displayName; }
         else entry.error = 'JSON 结构不完整：' + res.error;
@@ -2269,6 +2781,12 @@ var Actions = {
         return entry;
       });
     })).then(function (entries) {
+      var progressCount = 0;
+      entries = entries.filter(function (entry) {
+        if (!entry.progressOnly) return true;
+        progressCount += 1;
+        return false;
+      });
       entries.forEach(function (entry) {
         var idx = -1;
         for (var i = 0; i < App.files.length; i++) {
@@ -2282,7 +2800,13 @@ var Actions = {
       Router.render();
       var ok = entries.filter(function (e) { return e.group; }).length;
       var bad = entries.length - ok;
-      toast('已载入 ' + ok + ' 个可用文件' + (bad ? '，' + bad + ' 个无法解析' : ''));
+      var parts = [];
+      if (ok) parts.push('已载入 ' + ok + ' 个题库');
+      if (progressCount) parts.push('已载入 ' + progressCount + ' 个进度文件');
+      if (bad) parts.push(bad + ' 个无法解析');
+      toast(parts.length ? parts.join('，') : '未选择任何文件', bad ? 'error' : '');
+      var names = entries.filter(function (e) { return e.group; }).map(function (e) { return e.fileName; });
+      if (names.length) Actions.hydrateAll(names);
     });
   },
 
@@ -2381,7 +2905,7 @@ var Actions = {
     task.history = history;
     task.done = !!checked;
     task.doneAt = checked ? now : (task.doneAt || Model.lastDoneAt(task));
-    var saved = Store.setRecord(fileName, taskId, {
+    var saved = Store.setRecord(fileName, taskId, task.title, {
       done: task.done, doneAt: task.doneAt, history: history
     });
     AutoSave.schedule(fileName, taskId);
@@ -2459,12 +2983,22 @@ var Actions = {
 
   exportProgress: function () {
     if (!App.groups.length) { toast('还没有载入题库，无法导出', 'error'); return; }
-    var bundle = Model.buildExport(App.groups, Store.loadRecords());
+    var docs = Store.loadDocs();
     var d = new Date();
     var stamp = d.getFullYear() + U.pad2(d.getMonth() + 1) + U.pad2(d.getDate()) + '-' +
       U.pad2(d.getHours()) + U.pad2(d.getMinutes());
+    /* 单个题库时直接导出桌面版可用的 <题库名>_progress.json，多个题库时打包为可回导的 bundle */
+    if (App.groups.length === 1) {
+      var only = App.groups[0];
+      var onlyDoc = docs[only.fileName];
+      var name = Progress.progressName(only.fileName);
+      Store.download(name, onlyDoc ? Progress.serializeDoc(onlyDoc) : '');
+      toast('已导出「' + name + '」（与桌面版通用）');
+      return;
+    }
+    var bundle = Model.buildExport(App.groups, docs);
     Store.download('kyn_progress_' + stamp + '.json', JSON.stringify(bundle, null, 2));
-    toast('已导出 ' + App.groups.length + ' 个组的完成记录');
+    toast('已导出 ' + App.groups.length + ' 个题库的进度（files[].progress 即桌面版进度文件内容）');
   },
 
   importProgress: function (file) {
@@ -2473,12 +3007,14 @@ var Actions = {
       var data;
       try { data = JSON.parse(text); }
       catch (e) { toast('导入失败：不是合法的 JSON 文件', 'error'); return; }
-      var count = Model.collectImportRecords(data, file.name, Store.loadRecords());
-      if (!count) { toast('文件里没有可导入的完成记录', 'error'); return; }
-      Store.saveRecords();
+      var count = Model.collectImportDocs(data, file.name, Store.loadDocs());
+      if (!count) { toast('文件里没有可导入的进度记录', 'error'); return; }
+      Store.saveDocs();
       rebuildGroups();
+      var notice = App.progressNotice;
+      App.progressNotice = '';
       Router.render(true);
-      toast('已导入 ' + count + ' 条完成记录');
+      toast(notice ? notice + '；本次导入 ' + count + ' 条' : '已导入 ' + count + ' 条进度记录');
     }).catch(function (e) {
       toast('导入失败：' + ((e && e.message) ? e.message : '读取错误'), 'error');
     });
@@ -2574,6 +3110,11 @@ var Router = (function () {
     document.title = (ctx.group ? ctx.group.meta.groupName + ' · ' : '') +
       ['', '选择任务', '总览', '月度', '周度'][page] + ' · 任务进度追踪';
     lastPage = page;
+    if (App.progressNotice) {
+      var notice = App.progressNotice;
+      App.progressNotice = '';
+      toast(notice);
+    }
   }
 
   function onClick(e) {
@@ -2649,7 +3190,10 @@ var Router = (function () {
 
     restoreSession();
     render();
-    AutoSave.init().then(function () { AutoSave.paint(); });
+    AutoSave.init().then(function (restored) {
+      AutoSave.paint();
+      if (restored) Actions.hydrateAll();
+    });
     if (!Store.storageOK()) toast('浏览器禁用了本地存储，完成记录无法持久化', 'error');
   }
 
